@@ -9,14 +9,16 @@ def load_socks(filepath):
     socks = []
     with open(filepath, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
-        for row in reader:
+        for row_num, row in enumerate(reader, start=2):
             socks.append({
+                '行号': row_num,
                 '颜色': row['颜色'],
                 '尺码': int(row['尺码']),
                 '花纹': row['花纹'],
                 '左右脚标记': row['左右脚标记'],
                 '磨损程度': int(row['磨损程度']),
-                '所在收纳盒': row['所在收纳盒']
+                '所在收纳盒': row['所在收纳盒'],
+                'used': False
             })
     return socks
 
@@ -27,6 +29,39 @@ def group_socks(socks):
         key = (sock['颜色'], sock['尺码'], sock['花纹'])
         groups[key].append(sock)
     return groups
+
+
+def greedy_match(l_socks, r_socks):
+    pairs = []
+    used_r = set()
+    
+    l_sorted = sorted(l_socks, key=lambda x: x['磨损程度'])
+    
+    for l_sock in l_sorted:
+        best_match = None
+        best_diff = float('inf')
+        
+        for i, r_sock in enumerate(r_socks):
+            if i in used_r:
+                continue
+            wear_diff = abs(l_sock['磨损程度'] - r_sock['磨损程度'])
+            if wear_diff < best_diff:
+                best_diff = wear_diff
+                best_match = i
+        
+        if best_match is not None:
+            used_r.add(best_match)
+            r_sock = r_socks[best_match]
+            pairs.append({
+                'l': l_sock,
+                'r': r_sock,
+                'wear_diff': best_diff,
+                'issue': '磨损差异大' if best_diff >= 2 else None
+            })
+            l_sock['used'] = True
+            r_sock['used'] = True
+    
+    return pairs
 
 
 def analyze_group(key, socks):
@@ -46,38 +81,70 @@ def analyze_group(key, socks):
         'discard_suggestions': []
     }
     
-    min_pairs = min(len(l_socks), len(r_socks))
-    for i in range(min_pairs):
-        l = l_socks[i]
-        r = r_socks[i]
-        wear_diff = abs(l['磨损程度'] - r['磨损程度'])
-        pair_info = {
-            'l': l,
-            'r': r,
-            'wear_diff': wear_diff,
-            'issue': None
-        }
-        if wear_diff >= 2:
-            pair_info['issue'] = '磨损差异大'
-            result['discard_suggestions'].append(pair_info)
-        result['pairs'].append(pair_info)
+    pairs = greedy_match(l_socks, r_socks)
+    result['pairs'] = pairs
     
-    if len(l_socks) > len(r_socks):
-        for sock in l_socks[len(r_socks):]:
-            result['single'].append({'sock': sock, 'reason': '缺右脚'})
+    for pair in pairs:
+        if pair['issue']:
+            result['discard_suggestions'].append(pair)
     
-    if len(r_socks) > len(l_socks):
-        for sock in r_socks[len(l_socks):]:
-            result['single'].append({'sock': sock, 'reason': '缺左脚'})
+    unpaired_l = [s for s in l_socks if not s['used']]
+    unpaired_r = [s for s in r_socks if not s['used']]
     
-    if len(l_socks) > 0 and len(r_socks) == 0:
-        result['conflicts'].append({'type': '左右脚冲突', 'detail': f'{key} 全部是左脚，共{len(l_socks)}只'})
+    for sock in unpaired_l:
+        result['single'].append({'sock': sock, 'reason': '缺右脚'})
     
-    if len(r_socks) > 0 and len(l_socks) == 0:
-        result['conflicts'].append({'type': '左右脚冲突', 'detail': f'{key} 全部是右脚，共{len(r_socks)}只'})
+    for sock in unpaired_r:
+        result['single'].append({'sock': sock, 'reason': '缺左脚'})
     
-    if len(l_socks) > min_pairs + 1 or len(r_socks) > min_pairs + 1:
-        result['conflicts'].append({'type': '重复登记', 'detail': f'{key} 数量异常：左脚{len(l_socks)}只，右脚{len(r_socks)}只'})
+    has_multi_conflict = False
+    
+    if len(unpaired_l) >= 2:
+        boxes = set(s['所在收纳盒'] for s in unpaired_l)
+        if len(boxes) > 1:
+            box_info = ', '.join(f'{b}(行号{",".join(str(s["行号"]) for s in unpaired_l if s["所在收纳盒"] == b)})' for b in boxes)
+            result['conflicts'].append({
+                'type': '重复登记',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 有{len(unpaired_l)}只左脚未配对，分布在多个收纳盒：{box_info}'
+            })
+            has_multi_conflict = True
+        else:
+            row_nums = ', '.join(str(s['行号']) for s in unpaired_l)
+            result['conflicts'].append({
+                'type': '同款多只',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 有{len(unpaired_l)}只左脚未配对，行号({row_nums})'
+            })
+            has_multi_conflict = True
+    
+    if len(unpaired_r) >= 2:
+        boxes = set(s['所在收纳盒'] for s in unpaired_r)
+        if len(boxes) > 1:
+            box_info = ', '.join(f'{b}(行号{",".join(str(s["行号"]) for s in unpaired_r if s["所在收纳盒"] == b)})' for b in boxes)
+            result['conflicts'].append({
+                'type': '重复登记',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 有{len(unpaired_r)}只右脚未配对，分布在多个收纳盒：{box_info}'
+            })
+            has_multi_conflict = True
+        else:
+            row_nums = ', '.join(str(s['行号']) for s in unpaired_r)
+            result['conflicts'].append({
+                'type': '同款多只',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 有{len(unpaired_r)}只右脚未配对，行号({row_nums})'
+            })
+            has_multi_conflict = True
+    
+    if not has_multi_conflict:
+        if len(l_socks) > 0 and len(r_socks) == 0:
+            result['conflicts'].append({
+                'type': '左右脚不平衡',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 全部是左脚，共{len(l_socks)}只'
+            })
+        
+        if len(r_socks) > 0 and len(l_socks) == 0:
+            result['conflicts'].append({
+                'type': '左右脚不平衡',
+                'detail': f'{key[0]} {key[1]}码 {key[2]} 全部是右脚，共{len(r_socks)}只'
+            })
     
     return result
 
@@ -94,6 +161,77 @@ def get_box_stats(socks):
     return dict(stats)
 
 
+def find_cross_box_pairs(all_results):
+    suggestions = []
+    for result in all_results:
+        for pair in result['pairs']:
+            l_box = pair['l']['所在收纳盒']
+            r_box = pair['r']['所在收纳盒']
+            if l_box != r_box:
+                suggestions.append({
+                    'type': '跨盒移动',
+                    '颜色': result['key'][0],
+                    '尺码': result['key'][1],
+                    '花纹': result['key'][2],
+                    'l_sock': pair['l'],
+                    'r_sock': pair['r'],
+                    'from_box': l_box,
+                    'to_box': r_box,
+                    'reason': f'同对袜子分跨两个收纳盒：左脚在{l_box}，右脚在{r_box}'
+                })
+    return suggestions
+
+
+def find_mixing_groups(socks):
+    box_groups = defaultdict(lambda: defaultdict(list))
+    for sock in socks:
+        box = sock['所在收纳盒']
+        key = (sock['颜色'], sock['尺码'], sock['花纹'])
+        box_groups[box][key].append(sock)
+    
+    suggestions = []
+    for box, groups in box_groups.items():
+        group_count = len(groups)
+        if group_count > 1:
+            for key, sock_list in groups.items():
+                if len(sock_list) >= 2:
+                    suggestions.append({
+                        'type': '同款多双混放',
+                        '颜色': key[0],
+                        '尺码': key[1],
+                        '花纹': key[2],
+                        'box': box,
+                        'sock_count': len(sock_list),
+                        'socks': sock_list,
+                        'reason': f'{box}中有{group_count}种不同款式，建议按款式分组收纳'
+                    })
+    return suggestions
+
+
+def find_search_priorities(single_socks):
+    priorities = []
+    for single in single_socks:
+        sock = single['sock']
+        priority_score = 0
+        
+        if sock['磨损程度'] <= 2:
+            priority_score += 10
+        elif sock['磨损程度'] <= 3:
+            priority_score += 5
+        
+        priority_score += (5 - sock['磨损程度'])
+        
+        priorities.append({
+            'sock': sock,
+            'reason': single['reason'],
+            'priority': priority_score,
+            'priority_label': '高' if priority_score >= 12 else '中' if priority_score >= 8 else '低'
+        })
+    
+    priorities.sort(key=lambda x: x['priority'], reverse=True)
+    return priorities
+
+
 def generate_report(socks):
     groups = group_socks(socks)
     all_results = [analyze_group(key, socks) for key, socks in groups.items()]
@@ -103,16 +241,30 @@ def generate_report(socks):
     discard_pairs = []
     all_conflicts = []
     
+    used_socks = set()
+    
     for result in all_results:
         for pair in result['pairs']:
             if pair['issue']:
                 discard_pairs.append(pair)
+                used_socks.add(pair['l']['行号'])
+                used_socks.add(pair['r']['行号'])
             else:
                 matched_pairs.append(pair)
-        single_socks.extend(result['single'])
+                used_socks.add(pair['l']['行号'])
+                used_socks.add(pair['r']['行号'])
+        
+        for single in result['single']:
+            if single['sock']['行号'] not in used_socks:
+                single_socks.append(single)
+                used_socks.add(single['sock']['行号'])
+        
         all_conflicts.extend(result['conflicts'])
     
     box_stats = get_box_stats(socks)
+    cross_box_suggestions = find_cross_box_pairs(all_results)
+    mixing_suggestions = find_mixing_groups(socks)
+    search_priorities = find_search_priorities(single_socks)
     
     report_lines = []
     report_lines.append('=' * 60)
@@ -125,14 +277,14 @@ def generate_report(socks):
     for i, pair in enumerate(matched_pairs, 1):
         l = pair['l']
         r = pair['r']
-        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 左脚({l["所在收纳盒"]} 磨损{l["磨损程度"]}) | 右脚({r["所在收纳盒"]} 磨损{r["磨损程度"]})')
+        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 左脚({l["所在收纳盒"]} 磨损{l["磨损程度"]}) | 右脚({r["所在收纳盒"]} 磨损{r["磨损程度"]}) | 行号({l["行号"]},{r["行号"]})')
     
     report_lines.append('\n【二、待寻找清单】')
     report_lines.append(f'共 {len(single_socks)} 只单只')
     report_lines.append('-' * 40)
     for i, single in enumerate(single_socks, 1):
         sock = single['sock']
-        report_lines.append(f'{i}. {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚 | {single["reason"]} | 位置：{sock["所在收纳盒"]}')
+        report_lines.append(f'{i}. {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚 | {single["reason"]} | 位置：{sock["所在收纳盒"]} | 行号({sock["行号"]})')
     
     report_lines.append('\n【三、建议丢弃清单】')
     report_lines.append(f'共 {len(discard_pairs)} 对建议丢弃')
@@ -140,7 +292,7 @@ def generate_report(socks):
     for i, pair in enumerate(discard_pairs, 1):
         l = pair['l']
         r = pair['r']
-        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 磨损差异({l["磨损程度"]} vs {r["磨损程度"]}) | 建议丢弃')
+        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 磨损差异({l["磨损程度"]} vs {r["磨损程度"]}) | 建议丢弃 | 行号({l["行号"]},{r["行号"]})')
     
     report_lines.append('\n【四、异常情况提示】')
     report_lines.append(f'共 {len(all_conflicts)} 条异常')
@@ -154,6 +306,37 @@ def generate_report(socks):
         balance = stats['l'] - stats['r']
         balance_str = f'（{balance:+d}）' if balance != 0 else ''
         report_lines.append(f'{box}: 共{stats["total"]}只 | 左脚{stats["l"]}只 | 右脚{stats["r"]}只 {balance_str}')
+    
+    report_lines.append('\n【六、收纳调整建议】')
+    report_lines.append('-' * 40)
+    
+    report_lines.append('\n◆ 跨盒移动建议：')
+    if cross_box_suggestions:
+        for i, suggestion in enumerate(cross_box_suggestions, 1):
+            report_lines.append(f'{i}. [{suggestion["颜色"]} {suggestion["尺码"]}码 {suggestion["花纹"]}] 将{suggestion["from_box"]}的{suggestion["l_sock"]["左右脚标记"]}脚移至{suggestion["to_box"]}')
+            report_lines.append(f'   → 原因：{suggestion["reason"]}')
+            report_lines.append(f'   → 涉及行号：({suggestion["l_sock"]["行号"]},{suggestion["r_sock"]["行号"]})')
+    else:
+        report_lines.append('   无跨盒配对情况')
+    
+    report_lines.append('\n◆ 同款多双混放建议：')
+    if mixing_suggestions:
+        for i, suggestion in enumerate(mixing_suggestions, 1):
+            report_lines.append(f'{i}. [{suggestion["颜色"]} {suggestion["尺码"]}码 {suggestion["花纹"]}] 在{suggestion["box"]}中有{suggestion["sock_count"]}只')
+            report_lines.append(f'   → 原因：{suggestion["reason"]}')
+            row_nums = ', '.join(str(s['行号']) for s in suggestion['socks'])
+            report_lines.append(f'   → 涉及行号：({row_nums})')
+    else:
+        report_lines.append('   无同款多双混放情况')
+    
+    report_lines.append('\n◆ 待寻找优先级：')
+    if search_priorities:
+        for i, priority in enumerate(search_priorities, 1):
+            sock = priority['sock']
+            report_lines.append(f'{i}. [{priority["priority_label"]}] {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚 | {priority["reason"]}')
+            report_lines.append(f'   → 位置：{sock["所在收纳盒"]} | 磨损：{sock["磨损程度"]} | 行号({sock["行号"]})')
+    else:
+        report_lines.append('   无待寻找单只袜子')
     
     report_lines.append('\n' + '=' * 60)
     total_socks = len(socks)
