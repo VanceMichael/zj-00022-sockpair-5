@@ -4,6 +4,74 @@ import csv
 import argparse
 from collections import defaultdict
 
+PATTERN_ALIASES = {
+    '纯 色': '纯色',
+    '素色': '纯色',
+    '波点': '圆点',
+    '斜纹': '条纹',
+    '格子纹': '格子',
+}
+
+SIZE_ALIASES = {
+    'S': 's',
+    'M': 'm',
+    'L': 'l',
+    'XL': 'xl',
+    'XXL': 'xxl',
+}
+
+
+def normalize_sock(sock):
+    raw = {
+        '颜色': sock['颜色'],
+        '尺码': sock['尺码'],
+        '花纹': sock['花纹'],
+        '左右脚标记': sock['左右脚标记'],
+        '磨损程度': sock['磨损程度'],
+        '所在收纳盒': sock['所在收纳盒'],
+    }
+    
+    color = sock['颜色'].strip() if sock['颜色'] else ''
+    
+    size_raw = sock['尺码'].strip() if sock['尺码'] else ''
+    size_lower = size_raw.lower()
+    size = SIZE_ALIASES.get(size_lower, size_lower)
+    
+    pattern_raw = sock['花纹'].strip() if sock['花纹'] else ''
+    pattern = PATTERN_ALIASES.get(pattern_raw, pattern_raw)
+    pattern = PATTERN_ALIASES.get(pattern, pattern)
+    
+    lr_raw = sock['左右脚标记'].strip().upper() if sock['左右脚标记'] else ''
+    lr = lr_raw if lr_raw in ('L', 'R') else lr_raw
+    
+    wear_raw = sock['磨损程度']
+    try:
+        wear = int(wear_raw) if wear_raw.strip() else None
+    except ValueError:
+        wear = None
+    
+    box = sock['所在收纳盒'].strip() if sock['所在收纳盒'] else ''
+    
+    return {
+        '行号': sock['行号'],
+        '颜色': color,
+        '尺码': size,
+        '花纹': pattern,
+        '左右脚标记': lr,
+        '磨损程度': wear,
+        '所在收纳盒': box,
+        'used': False,
+        '_raw': raw,
+        '_normalized': {
+            '颜色': color != raw['颜色'],
+            '尺码': size != size_raw,
+            '花纹': pattern != raw['花纹'],
+            '左右脚标记': lr != raw['左右脚标记'],
+            '磨损程度': wear != wear_raw if wear_raw else False,
+            '所在收纳盒': box != raw['所在收纳盒'],
+        }
+    }
+
 
 def load_socks(filepath):
     socks = []
@@ -13,14 +81,80 @@ def load_socks(filepath):
             socks.append({
                 '行号': row_num,
                 '颜色': row['颜色'],
-                '尺码': int(row['尺码']),
+                '尺码': row['尺码'],
                 '花纹': row['花纹'],
                 '左右脚标记': row['左右脚标记'],
-                '磨损程度': int(row['磨损程度']),
+                '磨损程度': row['磨损程度'],
                 '所在收纳盒': row['所在收纳盒'],
                 'used': False
             })
     return socks
+
+
+def validate_hard_conflicts(socks):
+    conflicts = []
+    
+    for sock in socks:
+        if sock['左右脚标记'] not in ('L', 'R'):
+            conflicts.append({
+                'type': '左右脚标记非法',
+                'detail': f'行号({sock["行号"]}) 左右脚标记值为"{sock["_raw"]["左右脚标记"]}"，无法识别',
+                'socks': [sock],
+                'row_nums': [sock['行号']]
+            })
+        
+        if sock['磨损程度'] is None:
+            conflicts.append({
+                'type': '磨损程度非法',
+                'detail': f'行号({sock["行号"]}) 磨损程度值为"{sock["_raw"]["磨损程度"]}"，无法解析为数字',
+                'socks': [sock],
+                'row_nums': [sock['行号']]
+            })
+        
+        if not sock['颜色']:
+            conflicts.append({
+                'type': '颜色缺失',
+                'detail': f'行号({sock["行号"]}) 颜色字段为空',
+                'socks': [sock],
+                'row_nums': [sock['行号']]
+            })
+        
+        if not sock['尺码']:
+            conflicts.append({
+                'type': '尺码缺失',
+                'detail': f'行号({sock["行号"]}) 尺码字段为空',
+                'socks': [sock],
+                'row_nums': [sock['行号']]
+            })
+        
+        if not sock['花纹']:
+            conflicts.append({
+                'type': '花纹缺失',
+                'detail': f'行号({sock["行号"]}) 花纹字段为空',
+                'socks': [sock],
+                'row_nums': [sock['行号']]
+            })
+    
+    groups = defaultdict(lambda: {'L': [], 'R': []})
+    for sock in socks:
+        if sock['左右脚标记'] in ('L', 'R'):
+            key = (sock['颜色'], sock['尺码'], sock['花纹'])
+            groups[key][sock['左右脚标记']].append(sock)
+    
+    for key, sides in groups.items():
+        for side, sock_list in sides.items():
+            if len(sock_list) >= 2:
+                boxes = set(s['所在收纳盒'] for s in sock_list)
+                if len(boxes) > 1:
+                    box_info = ', '.join(f'{b}(行号{",".join(str(s["行号"]) for s in sock_list if s["所在收纳盒"] == b)})' for b in boxes)
+                    conflicts.append({
+                        'type': '盒号冲突',
+                        'detail': f'{key[0]} {key[1]}码 {key[2]} 有{len(sock_list)}只{side}脚，分布在多个收纳盒：{box_info}',
+                        'socks': sock_list,
+                        'row_nums': [s['行号'] for s in sock_list]
+                    })
+    
+    return conflicts
 
 
 def group_socks(socks):
@@ -52,11 +186,42 @@ def greedy_match(l_socks, r_socks):
         if best_match is not None:
             used_r.add(best_match)
             r_sock = r_socks[best_match]
+            
+            reasons = []
+            if l_sock['_normalized']['颜色']:
+                reasons.append(f'颜色清洗: "{l_sock["_raw"]["颜色"]}"→"{l_sock["颜色"]}"')
+            if l_sock['_normalized']['尺码']:
+                reasons.append(f'尺码清洗: "{l_sock["_raw"]["尺码"]}"→"{l_sock["尺码"]}"')
+            if l_sock['_normalized']['花纹']:
+                reasons.append(f'花纹清洗: "{l_sock["_raw"]["花纹"]}"→"{l_sock["花纹"]}"')
+            if l_sock['_normalized']['左右脚标记']:
+                reasons.append(f'左右脚清洗: "{l_sock["_raw"]["左右脚标记"]}"→"{l_sock["左右脚标记"]}"')
+            if r_sock['_normalized']['颜色']:
+                reasons.append(f'右脚颜色清洗: "{r_sock["_raw"]["颜色"]}"→"{r_sock["颜色"]}"')
+            if r_sock['_normalized']['尺码']:
+                reasons.append(f'右脚尺码清洗: "{r_sock["_raw"]["尺码"]}"→"{r_sock["尺码"]}"')
+            if r_sock['_normalized']['花纹']:
+                reasons.append(f'右脚花纹清洗: "{r_sock["_raw"]["花纹"]}"→"{r_sock["花纹"]}"')
+            if r_sock['_normalized']['左右脚标记']:
+                reasons.append(f'右脚左右脚清洗: "{r_sock["_raw"]["左右脚标记"]}"→"{r_sock["左右脚标记"]}"')
+            
+            if best_diff == 0:
+                reasons.append('磨损程度相同')
+            elif best_diff == 1:
+                reasons.append(f'磨损差异较小({l_sock["磨损程度"]} vs {r_sock["磨损程度"]})')
+            elif best_diff >= 3:
+                reasons.append(f'磨损差异较大({l_sock["磨损程度"]} vs {r_sock["磨损程度"]})')
+            else:
+                reasons.append(f'磨损差异({l_sock["磨损程度"]} vs {r_sock["磨损程度"]})')
+            
+            pair_reason = '; '.join(reasons) if reasons else '颜色、尺码、花纹完全匹配'
+            
             pairs.append({
                 'l': l_sock,
                 'r': r_sock,
                 'wear_diff': best_diff,
-                'issue': '磨损差异大' if best_diff >= 2 else None
+                'issue': '磨损差异大' if best_diff >= 3 else None,
+                'pair_reason': pair_reason
             })
             l_sock['used'] = True
             r_sock['used'] = True
@@ -92,10 +257,24 @@ def analyze_group(key, socks):
     unpaired_r = [s for s in r_socks if not s['used']]
     
     for sock in unpaired_l:
-        result['single'].append({'sock': sock, 'reason': '缺右脚'})
+        reasons = ['缺右脚']
+        if sock['_normalized']['颜色']:
+            reasons.append(f'颜色清洗: "{sock["_raw"]["颜色"]}"→"{sock["颜色"]}"')
+        if sock['_normalized']['尺码']:
+            reasons.append(f'尺码清洗: "{sock["_raw"]["尺码"]}"→"{sock["尺码"]}"')
+        if sock['_normalized']['花纹']:
+            reasons.append(f'花纹清洗: "{sock["_raw"]["花纹"]}"→"{sock["花纹"]}"')
+        result['single'].append({'sock': sock, 'reason': '; '.join(reasons)})
     
     for sock in unpaired_r:
-        result['single'].append({'sock': sock, 'reason': '缺左脚'})
+        reasons = ['缺左脚']
+        if sock['_normalized']['颜色']:
+            reasons.append(f'颜色清洗: "{sock["_raw"]["颜色"]}"→"{sock["颜色"]}"')
+        if sock['_normalized']['尺码']:
+            reasons.append(f'尺码清洗: "{sock["_raw"]["尺码"]}"→"{sock["尺码"]}"')
+        if sock['_normalized']['花纹']:
+            reasons.append(f'花纹清洗: "{sock["_raw"]["花纹"]}"→"{sock["花纹"]}"')
+        result['single'].append({'sock': sock, 'reason': '; '.join(reasons)})
     
     has_multi_conflict = False
     
@@ -233,13 +412,21 @@ def find_search_priorities(single_socks):
 
 
 def generate_report(socks):
-    groups = group_socks(socks)
-    all_results = [analyze_group(key, socks) for key, socks in groups.items()]
+    normalized_socks = [normalize_sock(s) for s in socks]
+    
+    hard_conflicts = validate_hard_conflicts(normalized_socks)
+    
+    valid_socks = [s for s in normalized_socks if s['左右脚标记'] in ('L', 'R') and s['磨损程度'] is not None]
+    
+    groups = group_socks(valid_socks)
+    all_results = [analyze_group(key, group_socks) for key, group_socks in groups.items()]
     
     matched_pairs = []
     single_socks = []
     discard_pairs = []
     all_conflicts = []
+    
+    all_conflicts.extend(hard_conflicts)
     
     used_socks = set()
     
@@ -261,54 +448,62 @@ def generate_report(socks):
         
         all_conflicts.extend(result['conflicts'])
     
-    box_stats = get_box_stats(socks)
+    box_stats = get_box_stats(normalized_socks)
     cross_box_suggestions = find_cross_box_pairs(all_results)
-    mixing_suggestions = find_mixing_groups(socks)
+    mixing_suggestions = find_mixing_groups(normalized_socks)
     search_priorities = find_search_priorities(single_socks)
     
     report_lines = []
-    report_lines.append('=' * 60)
-    report_lines.append('袜子整理报告')
-    report_lines.append('=' * 60)
+    report_lines.append('=' * 70)
+    report_lines.append('袜子整理报告（含数据清洗与异常归因）')
+    report_lines.append('=' * 70)
     
     report_lines.append('\n【一、可配对清单】')
     report_lines.append(f'共 {len(matched_pairs)} 对可配对')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     for i, pair in enumerate(matched_pairs, 1):
         l = pair['l']
         r = pair['r']
-        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 左脚({l["所在收纳盒"]} 磨损{l["磨损程度"]}) | 右脚({r["所在收纳盒"]} 磨损{r["磨损程度"]}) | 行号({l["行号"]},{r["行号"]})')
+        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]}')
+        report_lines.append(f'   ├── 左脚: {l["所在收纳盒"]} | 磨损{l["磨损程度"]} | 行号({l["行号"]})')
+        report_lines.append(f'   └── 右脚: {r["所在收纳盒"]} | 磨损{r["磨损程度"]} | 行号({r["行号"]})')
+        report_lines.append(f'   → 配对原因: {pair["pair_reason"]}')
     
     report_lines.append('\n【二、待寻找清单】')
     report_lines.append(f'共 {len(single_socks)} 只单只')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     for i, single in enumerate(single_socks, 1):
         sock = single['sock']
-        report_lines.append(f'{i}. {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚 | {single["reason"]} | 位置：{sock["所在收纳盒"]} | 行号({sock["行号"]})')
+        report_lines.append(f'{i}. {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚')
+        report_lines.append(f'   ├── 位置: {sock["所在收纳盒"]} | 磨损: {sock["磨损程度"]} | 行号({sock["行号"]})')
+        report_lines.append(f'   → 遗留原因: {single["reason"]}')
     
     report_lines.append('\n【三、建议丢弃清单】')
     report_lines.append(f'共 {len(discard_pairs)} 对建议丢弃')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     for i, pair in enumerate(discard_pairs, 1):
         l = pair['l']
         r = pair['r']
-        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]} | 磨损差异({l["磨损程度"]} vs {r["磨损程度"]}) | 建议丢弃 | 行号({l["行号"]},{r["行号"]})')
+        report_lines.append(f'{i}. {l["颜色"]} {l["尺码"]}码 {l["花纹"]}')
+        report_lines.append(f'   ├── 左脚: {l["所在收纳盒"]} | 磨损{l["磨损程度"]} | 行号({l["行号"]})')
+        report_lines.append(f'   └── 右脚: {r["所在收纳盒"]} | 磨损{r["磨损程度"]} | 行号({r["行号"]})')
+        report_lines.append(f'   → 丢弃原因: {pair["pair_reason"]}')
     
     report_lines.append('\n【四、异常情况提示】')
     report_lines.append(f'共 {len(all_conflicts)} 条异常')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     for i, conflict in enumerate(all_conflicts, 1):
         report_lines.append(f'{i}. [{conflict["type"]}] {conflict["detail"]}')
     
     report_lines.append('\n【五、收纳盒统计】')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     for box, stats in box_stats.items():
         balance = stats['l'] - stats['r']
         balance_str = f'（{balance:+d}）' if balance != 0 else ''
         report_lines.append(f'{box}: 共{stats["total"]}只 | 左脚{stats["l"]}只 | 右脚{stats["r"]}只 {balance_str}')
     
     report_lines.append('\n【六、收纳调整建议】')
-    report_lines.append('-' * 40)
+    report_lines.append('-' * 50)
     
     report_lines.append('\n◆ 跨盒移动建议：')
     if cross_box_suggestions:
@@ -333,16 +528,19 @@ def generate_report(socks):
     if search_priorities:
         for i, priority in enumerate(search_priorities, 1):
             sock = priority['sock']
-            report_lines.append(f'{i}. [{priority["priority_label"]}] {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚 | {priority["reason"]}')
+            report_lines.append(f'{i}. [{priority["priority_label"]}] {sock["颜色"]} {sock["尺码"]}码 {sock["花纹"]} | {sock["左右脚标记"]}脚')
             report_lines.append(f'   → 位置：{sock["所在收纳盒"]} | 磨损：{sock["磨损程度"]} | 行号({sock["行号"]})')
+            report_lines.append(f'   → 原因：{priority["reason"]}')
     else:
         report_lines.append('   无待寻找单只袜子')
     
-    report_lines.append('\n' + '=' * 60)
+    report_lines.append('\n' + '=' * 70)
     total_socks = len(socks)
+    total_valid = len(valid_socks)
+    total_invalid = total_socks - total_valid
     total_pairs = len(matched_pairs) + len(discard_pairs)
-    report_lines.append(f'总计：{total_socks} 只袜子，{total_pairs} 对配对，{len(single_socks)} 只单只')
-    report_lines.append('=' * 60)
+    report_lines.append(f'总计：{total_socks} 只袜子（有效{total_valid}只，无效{total_invalid}只），{total_pairs} 对配对，{len(single_socks)} 只单只')
+    report_lines.append('=' * 70)
     
     return '\n'.join(report_lines)
 
